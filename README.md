@@ -15,6 +15,8 @@ Hardware, runtime, quantization, and context and cache policy differ between the
 - **AMD Radeon RX 9070 XT (gfx1201).** Adapted llama.cpp on Vulkan with Q8_0 decoder weights, a BF16 audio projection, and F16 encoder and decoder KV, in the No-A8 configuration. The card ran with a 250 W cap.
 - **NVIDIA GeForce RTX 5070 Ti (SM120).** vLLM 0.33.0 with selective NVFP4 on 78 decoder MLP linears, BF16 activations, FP8 E4M3 KV, and Marlin W4A16 kernels. The checkpoint is published as [Voxtral-Mini-4B-Realtime-2602-NVFP4-vLLM-SM120](https://huggingface.co/lspohn/Voxtral-Mini-4B-Realtime-2602-NVFP4-vLLM-SM120).
 
+Model files are on Hugging Face. [AMD selective GGUFs](https://huggingface.co/lspohn/Voxtral-Mini-4B-Realtime-2602-Selective-GGUF) · [NVIDIA vLLM checkpoint](https://huggingface.co/lspohn/Voxtral-Mini-4B-Realtime-2602-NVFP4-vLLM-SM120) · [NVIDIA NVFP4 MLP weights](https://huggingface.co/lspohn/Voxtral-Mini-4B-Realtime-2602-NVFP4-MLP-SM120).
+
 Quantized weight storage alone does not select a native low-precision operation.
 The formats above describe how weights and caches are stored, and the kernels named are the ones that executed.
 
@@ -52,7 +54,7 @@ Peak memory is whole-card and includes background services.
 
 All other weights stayed unchanged.
 The final Q6 trial has one full run per arm, and the earlier Up-Q4 comparison had two runs.
-The Q4 and Q6 variants are release candidates with no public download at present.
+Both variants and their shared BF16 audio projector are available in the [AMD selective GGUF release](https://huggingface.co/lspohn/Voxtral-Mini-4B-Realtime-2602-Selective-GGUF).
 
 ### AMD runtime work
 

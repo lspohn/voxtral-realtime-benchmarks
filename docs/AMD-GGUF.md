@@ -11,6 +11,4 @@ The checked [manifest](../models/amd-manifest.json) lists the exact files, byte 
 
 Both candidates use the same BF16 audio projector and F16 K/V. The kernel policy retains higher-precision activations. Measured throughput was practically unchanged in the final comparison. Review these outputs on unseen domain data before deployment.
 
-The initial HF package should include the two candidate decoder files, the exact projector reference and hash, the Apache-2.0 license and NOTICE, and a model card describing the matched runtime and test scope. Keep the baseline download as a pinned upstream reference. Add the GitHub exchange link to the existing NVIDIA model card after GitHub publication.
-
-Proposed HF ID: `lspohn/Voxtral-Mini-4B-Realtime-2602-Selective-GGUF`.
+The [Hugging Face release](https://huggingface.co/lspohn/Voxtral-Mini-4B-Realtime-2602-Selective-GGUF) contains both candidate decoder files, the shared BF16 projector, their SHA-256 digests and the applicable license and notices. The reference Q8 file remains available from the [pinned upstream conversion](https://huggingface.co/ggml-org/Voxtral-Mini-4B-Realtime-2602-GGUF/tree/0b0f7ac97a2bc290053ec2339b70227c59ae6386).
