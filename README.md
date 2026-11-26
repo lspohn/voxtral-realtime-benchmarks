@@ -2,7 +2,7 @@
 
 Dr. Lucas Spohn · Idana AG, Freiburg, Germany
 
-Where does the throughput of an optimized AMD streaming stack approach a comparable NVIDIA stack, and where does finalization latency still diverge? We tested the two systems with [Mistral Voxtral Mini 4B Realtime 2602](https://huggingface.co/mistralai/Voxtral-Mini-4B-Realtime-2602) (Apache-2.0)?
+Where does the throughput of an optimized AMD streaming stack approach a comparable NVIDIA stack, and where does finalization latency still diverge? We tested the two systems with [Mistral Voxtral Mini 4B Realtime 2602](https://huggingface.co/mistralai/Voxtral-Mini-4B-Realtime-2602) (Apache-2.0).
 This repository documents two tested serving recipes, the measurements behind them, and the limits of what those measurements show.
 
 **On 24 matched public clips, the RX 9070 XT reached 82% of the RTX 5070 Ti throughput.** The RTX maintained a shorter tail delay in separately paced cohorts. On AMD, encoder and scheduling changes mattered more to call behavior than the tested decoder kernel tweaks.
