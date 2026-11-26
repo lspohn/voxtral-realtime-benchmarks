@@ -1,0 +1,16 @@
+workload,platform,recipe,clients,metric,value,unit,scope
+timing-24,RX 9070 XT,Vulkan Q8 F16 KV,8,throughput_median,13.306746290678564,audio_s/wall_s,unpaced
+short-fleurs,RX 9070 XT,Vulkan Q8 F16 KV,8,finalization_p95,0.6923924526821361,s,three paced cohorts
+short-fleurs,RX 9070 XT,Vulkan Q8 F16 KV,16,finalization_p95,1.4982538123168052,s,three paced cohorts
+timing-24,RTX 5070 Ti,vLLM NVFP4 FP8 KV,8,throughput_median,16.21340690197283,audio_s/wall_s,unpaced
+short-fleurs,RTX 5070 Ti,vLLM NVFP4 FP8 KV,8,finalization_p95,0.36171800779411567,s,three paced cohorts
+short-fleurs,RTX 5070 Ti,vLLM NVFP4 FP8 KV,16,finalization_p95,0.4356348856003024,s,three paced cohorts
+selective-amd,RX 9070 XT,Q8,16,card_peak,10.942,GiB,one run per arm
+selective-amd,RX 9070 XT,Q8,16,throughput,23.952,audio_s/wall_s,one run per arm
+selective-amd,RX 9070 XT,Q8,16,finalization_p95,2.094,s,one run per arm
+selective-amd,RX 9070 XT,Up Q4,16,card_peak,10.597,GiB,one run per arm
+selective-amd,RX 9070 XT,Up Q4,16,throughput,23.955,audio_s/wall_s,one run per arm
+selective-amd,RX 9070 XT,Up Q4,16,finalization_p95,2.094,s,one run per arm
+selective-amd,RX 9070 XT,Up Q4 + Gate Q6,16,card_peak,10.434,GiB,one run per arm
+selective-amd,RX 9070 XT,Up Q4 + Gate Q6,16,throughput,23.953,audio_s/wall_s,one run per arm
+selective-amd,RX 9070 XT,Up Q4 + Gate Q6,16,finalization_p95,2.053,s,one run per arm

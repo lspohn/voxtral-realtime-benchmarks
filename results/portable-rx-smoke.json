@@ -1,0 +1,65 @@
+{
+  "scope": "One public input per recipe, confirms execution only",
+  "runtime_commit": "6b9c0cfcba5ef1e86c14f0d4925578e245274d95",
+  "audio_id": "diagnostic:c32:de:0:short",
+  "audio_sha256": "2cbab33e5c337ef0fe518d79a433e9136ba2e45c078d039aa4f21e1c0a83c7f7",
+  "runs": {
+    "q8": {
+      "backend": "llama",
+      "streams": 1,
+      "paced": false,
+      "attempted": 1,
+      "completed": 1,
+      "failed": 0,
+      "p95_finalization_s": null,
+      "quality_completed_only": {
+        "de": {
+          "reference_words": 23,
+          "word_errors": 0,
+          "empty": 0,
+          "wer_percent": 0.0
+        }
+      },
+      "direct_encoder_f16_kv": true,
+      "no_a8_selected_tensors": 234
+    },
+    "up-q4": {
+      "backend": "llama",
+      "streams": 1,
+      "paced": false,
+      "attempted": 1,
+      "completed": 1,
+      "failed": 0,
+      "p95_finalization_s": null,
+      "quality_completed_only": {
+        "de": {
+          "reference_words": 23,
+          "word_errors": 0,
+          "empty": 0,
+          "wer_percent": 0.0
+        }
+      },
+      "direct_encoder_f16_kv": true,
+      "no_a8_selected_tensors": 234
+    },
+    "up-q4-gate-q6": {
+      "backend": "llama",
+      "streams": 1,
+      "paced": false,
+      "attempted": 1,
+      "completed": 1,
+      "failed": 0,
+      "p95_finalization_s": null,
+      "quality_completed_only": {
+        "de": {
+          "reference_words": 23,
+          "word_errors": 0,
+          "empty": 0,
+          "wer_percent": 0.0
+        }
+      },
+      "direct_encoder_f16_kv": true,
+      "no_a8_selected_tensors": 234
+    }
+  }
+}

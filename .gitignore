@@ -1,0 +1,11 @@
+__pycache__/
+.venv/
+build/
+runs/
+*.wav
+*.flac
+*.gguf
+*.safetensors
+*.parquet
+*.log
+.env*

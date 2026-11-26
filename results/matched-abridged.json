@@ -1,0 +1,85 @@
+{
+  "amd": {
+    "no-a8-copy-c8-01": {
+      "paced_completed": 24,
+      "paced_failed": 0,
+      "peak_card_gib": 8.934532165527344,
+      "unpaced_rates": [
+        12.597921154314506,
+        13.300701121811008,
+        12.847134703951973
+      ],
+      "unpaced_median": 12.847134703951973,
+      "p95_finalization_ms": 688.0448912451972,
+      "per_repeat_p95_ms": [
+        619.6546564432796,
+        591.7050350760114,
+        738.8315766439777
+      ]
+    },
+    "no-a8-direct-c8-01": {
+      "paced_completed": 24,
+      "paced_failed": 0,
+      "peak_card_gib": 8.923301696777344,
+      "unpaced_rates": [
+        13.39044383998359,
+        13.306746290678564,
+        13.163580475669644
+      ],
+      "unpaced_median": 13.306746290678564,
+      "p95_finalization_ms": 692.3924526821361,
+      "per_repeat_p95_ms": [
+        710.7357309812218,
+        675.1784536493946,
+        637.6055543923288
+      ]
+    },
+    "no-a8-copy-c16-01": {
+      "paced_completed": 48,
+      "paced_failed": 0,
+      "peak_card_gib": 10.941574096679688,
+      "unpaced_rates": [],
+      "unpaced_median": null,
+      "p95_finalization_ms": 1616.0036311794538,
+      "per_repeat_p95_ms": [
+        1582.919891523198,
+        1561.4019200229086,
+        1637.455071242293
+      ]
+    },
+    "no-a8-direct-c16-01": {
+      "paced_completed": 48,
+      "paced_failed": 0,
+      "peak_card_gib": 10.938175201416016,
+      "unpaced_rates": [],
+      "unpaced_median": null,
+      "p95_finalization_ms": 1498.2538123168051,
+      "per_repeat_p95_ms": [
+        1551.6181794914887,
+        1121.85682469164,
+        1304.8364320187825
+      ]
+    }
+  },
+  "nvidia": {
+    "8": {
+      "completed": 24,
+      "p95_finalization_ms": 361.7180077941157,
+      "max_finalization_ms": 365.0058089988306,
+      "unpaced_rates": [
+        16.508107935107354,
+        16.46065959267472,
+        17.113345812183606,
+        15.458327525143215,
+        15.883176209535598,
+        15.96615421127094
+      ],
+      "unpaced_median": 16.21340690197283
+    },
+    "16": {
+      "completed": 48,
+      "p95_finalization_ms": 435.63488560030237,
+      "max_finalization_ms": 463.05096289142966
+    }
+  }
+}

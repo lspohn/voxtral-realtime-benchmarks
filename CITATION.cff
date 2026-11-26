@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "Please cite this repository if you use its measurements or patches."
+title: "Voxtral Realtime on Consumer GPUs"
+type: software
+authors:
+  - given-names: Lucas
+    family-names: Spohn
+    affiliation: Idana AG
+repository-code: https://github.com/lspohn/voxtral-realtime-benchmarks
+license: Apache-2.0

@@ -1,0 +1,48 @@
+[
+  {
+    "id": "q8-reference",
+    "bytes": 3657630944,
+    "sha256": "aa1df815ca5f95c0d964efef9661a138734f4419f68b86947feacdd19ea142d3",
+    "status": "reference",
+    "source": {
+      "repo": "ggml-org/Voxtral-Mini-4B-Realtime-2602-GGUF",
+      "revision": "0b0f7ac97a2bc290053ec2339b70227c59ae6386",
+      "filename": "Voxtral-Mini-4B-Realtime-2602-Q8_0.gguf"
+    }
+  },
+  {
+    "id": "bf16-projector",
+    "bytes": 1991745792,
+    "sha256": "97520f6b498c9b6fe0963a31ed162845dede1cd0232d6cab139724f556c8abfe",
+    "status": "shared projector",
+    "source": {
+      "repo": "ggml-org/Voxtral-Mini-4B-Realtime-2602-GGUF",
+      "revision": "0b0f7ac97a2bc290053ec2339b70227c59ae6386",
+      "filename": "mmproj-Voxtral-Mini-4B-Realtime-2602-BF16.gguf"
+    }
+  },
+  {
+    "id": "up-q4",
+    "bytes": 3289580928,
+    "sha256": "a5e0a92e10d6e31b87196c676b2b24b51f80e5a63f552bd71d7df14bb29f75ba",
+    "status": "recommended initial HF candidate",
+    "historical_tensor_audit_digest_matches": true,
+    "replaced_tensors": 26
+  },
+  {
+    "id": "up-q4-gate-q6",
+    "bytes": 3111306592,
+    "sha256": "a2b0ad1f77986e6c35d26558c50d1fd0b5ee69fa0ddb3aa7de08a7044d67495f",
+    "status": "experimental lower-memory HF candidate",
+    "historical_tensor_audit_digest_matches": true,
+    "replaced_tensors": 52
+  },
+  {
+    "id": "up-q4-gate-down-q6",
+    "bytes": 2933032288,
+    "sha256": "b94106e83bcf974e8f5e1136b5f16faf6b66a2cbd545a15ba21b0803d274d898",
+    "status": "excluded after failed development gate",
+    "historical_tensor_audit_digest_matches": true,
+    "replaced_tensors": 78
+  }
+]

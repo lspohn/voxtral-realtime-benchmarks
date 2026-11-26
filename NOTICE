@@ -1,0 +1,12 @@
+Voxtral Realtime on Consumer GPUs
+Copyright 2026 Idana AG, Freiburg, Germany. Research by Dr. Lucas Spohn.
+
+Original pretrained model: Mistral AI, Voxtral Mini 4B Realtime 2602 (Apache 2.0).
+https://huggingface.co/mistralai/Voxtral-Mini-4B-Realtime-2602
+GGUF conversion by ggml-org. Quantization and measurement by the research authors.
+
+llama.cpp modifications are supplied as a patch against the pinned MIT-licensed
+revision. The original MIT terms are in licenses/llama.cpp-MIT.txt.
+The fixture preparation script derives from the Apache-licensed NVIDIA serving release.
+Public fixture metadata references Google FLEURS (CC BY 4.0).
+https://huggingface.co/datasets/google/fleurs

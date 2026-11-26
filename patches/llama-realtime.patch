@@ -1,0 +1,918 @@
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1,3 +1,5 @@
++#include <set>
++#include <cstdio>
+ #include "ggml-vulkan-common.h"
+ 
+ static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& device) {
+@@ -2403,6 +2405,15 @@
+                                     const std::string& name, size_t len, const void* data, uint32_t pc_size, uint32_t pc) {
+             spec_fn_t qs = [&, type_a=key.type_a](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_spec_quant(wt, a, (uint32_t)type_a); };
+             auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id);
++            if(device->architecture == AMD_RDNA4 && key.type_a == GGML_TYPE_Q8_0 &&
++               key.type_b == GGML_TYPE_F16 && !key.mul_mat_id && tc.size() == 3) {
++                auto narrow=tc.front();
++                GGML_ASSERT(narrow.warptile[8] <= 16 && 16 % narrow.warptile[8] == 0);
++                narrow.warptile[2]=16; // BN
++                narrow.warptile[5]=16; // WN
++                narrow.wg_denoms[1]=16;
++                tc.push_back(narrow); // explicit selector only; original three stay in order
++            }
+             if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, pc, qs, false, true, 0, true, cm1_pin);
+         };
+         // int8 MMQ helper: per-type cm1 shader, warptile passed as-is (carries DEVICE_ARCH in
+@@ -6111,6 +6122,7 @@
+         uint32_t m, uint32_t n, bool aligned, bool mul_mat_id) {
+     auto& selector = mul_mat_id ? ctx->device->matmul_id_tile_selector : ctx->device->matmul_tile_selector;
+     uint32_t idx = selector(m, n, 0, ctx->device->shader_core_count, configs);
++    if (configs.size() > 3 && idx > 2) idx=2;
+     if (idx >= configs.size()) idx = (uint32_t)configs.size() - 1;
+     return (aligned && configs[idx].aligned) ? configs[idx].aligned : configs[idx].unaligned;
+ }
+@@ -6120,6 +6132,7 @@
+         uint32_t m, uint32_t n, bool mul_mat_id) {
+     auto& selector = mul_mat_id ? ctx->device->matmul_id_tile_selector : ctx->device->matmul_tile_selector;
+     uint32_t idx = selector(m, n, 0, ctx->device->shader_core_count, configs);
++    if (configs.size() > 3 && idx > 2) idx=2;
+     if (idx >= configs.size()) idx = (uint32_t)configs.size() - 1;
+     return configs[idx].align;
+ }
+@@ -6478,6 +6491,26 @@
+ 
+     GGML_ASSERT(mmp_map != nullptr);
+ 
++    // Qualified decoder-only experiment: keep weights and activation policy unchanged.
++    const bool vox_target = ctx->device->architecture == AMD_RDNA4 &&
++        src0->type == GGML_TYPE_Q8_0 && ggml_prec_get_src(dst, 1) == GGML_PREC_F16 &&
++        ne11 >= 9 && ne11 <= 16 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
++        ((ne00 == 3072 && (ne01 == 9216 || ne01 == 4096 || ne01 == 1024)) ||
++         (ne01 == 3072 && (ne00 == 9216 || ne00 == 4096)));
++    static const int vox_tile = std::getenv("VOXTRAL_KERNEL_TILE") ? std::atoi(std::getenv("VOXTRAL_KERNEL_TILE")) : -1;
++    static const int vox_split = std::getenv("VOXTRAL_KERNEL_SPLIT_K") ? std::atoi(std::getenv("VOXTRAL_KERNEL_SPLIT_K")) : 0;
++    static const bool vox_attention_only = std::getenv("VOXTRAL_KERNEL_ATTENTION_ONLY") && std::string(std::getenv("VOXTRAL_KERNEL_ATTENTION_ONLY")) == "1";
++    static const bool vox_tile_all = std::getenv("VOXTRAL_KERNEL_TILE_ALL") && std::string(std::getenv("VOXTRAL_KERNEL_TILE_ALL")) == "1";
++    const bool vox_tune = vox_target && (!vox_attention_only ||
++        (ne00 == 3072 && (ne01 == 4096 || ne01 == 1024)) || (ne00 == 4096 && ne01 == 3072));
++    GGML_ASSERT(vox_tile >= -1 && vox_tile <= 3);
++    GGML_ASSERT(vox_split == 0 || vox_split == 1 || vox_split == 2 || vox_split == 4 || vox_split == 8);
++    std::vector<vk_matmul_pipeline_pair> vox_configs;
++    if ((vox_tune || (vox_target && vox_tile_all)) && vox_tile >= 0) {
++        GGML_ASSERT((size_t)vox_tile < mmp_map->size());
++        vox_configs.push_back(mmp_map->at(vox_tile));
++        mmp_map = &vox_configs;
++    }
+     const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, ne11, false));
+     const bool aligned = !quantize_y && ne10 == kpad && ne01 > 8 && ne11 > 8;
+ 
+@@ -6494,7 +6527,18 @@
+     const uint64_t y_ne = padded_n * ne10 * ne12 * ne13;
+     const uint64_t d_ne = ggml_nelements(dst);
+ 
+-    const uint32_t split_k = ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, pipeline);
++    uint32_t split_k = ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, pipeline);
++    if(vox_tune && vox_split && !disable_split_k) {
++        split_k = vox_split;
++        while(split_k > 1 && ROUNDUP_POW2(CEIL_DIV(ne10, split_k),256)*(split_k-1) >= ne10) --split_k;
++    }
++    if(vox_target && std::getenv("VOXTRAL_KERNEL_TRACE")) {
++        static std::set<std::string> seen;
++        const std::string key = pipeline->name + ":" + std::to_string(ne01) + ":" + std::to_string(ne11) + ":" + std::to_string(ne10);
++        if(seen.insert(key).second)std::fprintf(stderr,"VOXTRAL_KERNEL_SELECT m=%llu n=%llu k=%llu tile=%d split=%u pipeline=%s wg=%u,%u qx_dequant=%d y_type=%s no_a8=1\n",
++            (unsigned long long)ne01,(unsigned long long)ne11,(unsigned long long)ne10,vox_tile,split_k,pipeline->name.c_str(),
++            pipeline->wg_denoms[0],pipeline->wg_denoms[1],(int)qx_needs_dequant,ggml_type_name(y_kernel_type));
++    }
+ 
+     const uint64_t qx_sz = ggml_type_size(src0->type) * x_ne / ggml_blck_size(src0->type);
+     const uint64_t qy_sz = ggml_type_size(src1->type) * y_ne / ggml_blck_size(src1->type);
+--- a/tools/mtmd/clip.cpp
++++ b/tools/mtmd/clip.cpp
+@@ -1,3 +1,6 @@
++#include <chrono>
++#include <cstdlib>
++#include <cstring>
+ #include "clip.h"
+ #include "clip-impl.h"
+ #include "clip-model.h"
+@@ -813,12 +816,22 @@
+     if (flash_attn_type == CLIP_FLASH_ATTN_TYPE_ENABLED) {
+         ggml_tensor * v = ggml_permute(ctx0, v_cur, 0, 2, 1, 3);
+ 
+-        k = ggml_cast(ctx0, k, GGML_TYPE_F16);
+-        v = ggml_cast(ctx0, v, GGML_TYPE_F16);
++        const char * direct_flag = std::getenv("VOXTRAL_ENCODER_DIRECT_KV");
++        const bool requested_direct = direct_flag && std::strcmp(direct_flag,"1") == 0;
++        GGML_ASSERT(!direct_flag || std::strcmp(direct_flag,"0") == 0 || requested_direct);
++        const bool direct_f16 = requested_direct && proj_type == PROJECTOR_TYPE_VOXTRAL_RT &&
++            k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16;
++        // F32 loader warmup keeps the original casts. Actual direct-read states
++        // must remain F16, checked by the batched streaming path below.
++        if (!direct_f16) {
++            k = ggml_cast(ctx0, k, GGML_TYPE_F16);
++            v = ggml_cast(ctx0, v, GGML_TYPE_F16);
++        }
+         // mask must be f16 here, use build_inp_attn_mask()
+         GGML_ASSERT(!kq_mask || kq_mask->type == GGML_TYPE_F16);
+ 
+         cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, 0.0f, 0.0f);
++        if (direct_f16) ggml_format_name(cur,"encoder_direct_kv_%d",il);
+         ggml_prec_set_acc(cur, GGML_PREC_F32);
+         if (sinks != nullptr) {
+             ggml_flash_attn_ext_add_sinks(cur, sinks);
+@@ -5319,6 +5332,20 @@
+     const int d_head    = hparams.n_embd_head > 0 ? hparams.n_embd_head : hparams.n_embd / hparams.n_head;
+     const int n_embd_kv = hparams.n_head_kv * d_head;
+ 
++    ggml_type voxtral_kv_type = GGML_TYPE_F16;
++    if (const char * value = std::getenv("VOXTRAL_ENCODER_KV_TYPE")) {
++        if (std::strcmp(value, "q8_0") == 0) voxtral_kv_type = GGML_TYPE_Q8_0;
++        else if (std::strcmp(value, "f16") != 0) {
++            LOG_ERR("VOXTRAL_ENCODER_KV invalid type; use f16 or q8_0\n");
++            return nullptr;
++        }
++    }
++    if (voxtral_kv_type != GGML_TYPE_F16 &&
++        (ctx->flash_attn_type != CLIP_FLASH_ATTN_TYPE_ENABLED ||
++         d_head % ggml_blck_size(voxtral_kv_type) != 0)) {
++        LOG_ERR("VOXTRAL_ENCODER_KV requires explicit flash attention and aligned heads\n");
++        return nullptr;
++    }
+     auto st = std::make_unique<clip_enc_state>();
+     st->n_ctx = hparams.attn_window_size + n_frames_max;
+     st->slot_pos.assign(st->n_ctx, -1);
+@@ -5330,8 +5357,8 @@
+     };
+     st->ctx_data.reset(ggml_init(params));
+     for (int il = 0; il < n_layer; il++) {
+-        ggml_tensor * k = ggml_new_tensor_2d(st->ctx_data.get(), GGML_TYPE_F16, n_embd_kv, st->n_ctx);
+-        ggml_tensor * v = ggml_new_tensor_2d(st->ctx_data.get(), GGML_TYPE_F16, n_embd_kv, st->n_ctx);
++        ggml_tensor * k = ggml_new_tensor_2d(st->ctx_data.get(), voxtral_kv_type, n_embd_kv, st->n_ctx);
++        ggml_tensor * v = ggml_new_tensor_2d(st->ctx_data.get(), voxtral_kv_type, n_embd_kv, st->n_ctx);
+         ggml_format_name(k, "enc_state_k_%d", il);
+         ggml_format_name(v, "enc_state_v_%d", il);
+         st->k.push_back(k);
+@@ -5346,6 +5373,8 @@
+     ggml_backend_buffer_clear(st->buf.get(), 0);
+ 
+     LOG_INF("%s: encoder state: %d slots, %.2f MiB\n", __func__, st->n_ctx, ggml_backend_buffer_get_size(st->buf.get()) / 1024.0 / 1024.0);
++    LOG_WRN("VOXTRAL_ENCODER_KV dtype=%s slots=%d state_bytes=%zu attention_read=f16\n",
++        ggml_type_name(voxtral_kv_type), st->n_ctx, ggml_backend_buffer_get_size(st->buf.get()));
+ 
+     return st.release();
+ }
+@@ -7304,3 +7333,8 @@
+ void clip_set_debug_output_embeddings(clip_ctx * ctx, bool enable) {
+     ctx->debug_output_embeddings = enable;
+ }
++
++#include "voxtral_batch_graph.inc"
++
++ggml_backend_t clip_voxtral_start_cache_backend(clip_ctx * ctx);
++ggml_backend_t clip_voxtral_start_cache_backend(clip_ctx * ctx) { return ctx->backend; }
+--- a/tools/mtmd/mtmd.cpp
++++ b/tools/mtmd/mtmd.cpp
+@@ -564,7 +564,10 @@
+     return params;
+ }
+ 
++struct voxtral_start_cache;
++
+ struct mtmd_context {
++    std::shared_ptr<voxtral_start_cache> voxtral_start;
+     struct clip_ctx * ctx_v; // vision
+     struct clip_ctx * ctx_a; // audio
+     std::vector<float> out_embd; // image embedding vector
+@@ -3499,7 +3502,13 @@
+ };
+ 
+ // Voxtral Realtime: a row is an audio embedding plus the embedding of the previous token
++static void voxtral_encoder_batch_report();
++
++struct mtmd_audio_stream_voxtral_rt;
++static bool voxtral_start_cache_apply(mtmd_audio_stream_voxtral_rt *);
++
+ struct mtmd_audio_stream_voxtral_rt : mtmd_audio_stream {
++    bool batch_prepared = false;
+     clip_enc_state * enc_state = nullptr;
+ 
+     int n_fft;
+@@ -3516,6 +3525,7 @@
+ 
+     ~mtmd_audio_stream_voxtral_rt() override {
+         clip_enc_state_free(enc_state);
++        voxtral_encoder_batch_report();
+     }
+ 
+     bool    init(const mtmd_audio_stream_params & params) override;
+@@ -3660,6 +3670,18 @@
+     frames_per_tok  = 2 * hparams->proj_stack_factor;
+     samples_per_tok = frames_per_tok * hop;
+     n_frames_max    = (hparams->warmup_audio_size - 2) / 2;
++    // Bound only the extra encoder work reserve; attention window stays unchanged.
++    if (const char * cap_env = std::getenv("VOXTRAL_ENCODER_MAX_FRAMES")) {
++        char * end = nullptr;
++        const long cap = std::strtol(cap_env, &end, 10);
++        if (!end || *end != '\0' || cap < 16 || cap > n_frames_max || cap % 4 != 0) {
++            LOG_ERR("%s: invalid VOXTRAL_ENCODER_MAX_FRAMES\n", __func__);
++            return false;
++        }
++        LOG_WRN("%s: VOXTRAL_ENCODER_CAP original=%d active=%ld window=%d\n", __func__, n_frames_max, cap, hparams->attn_window_size);
++        n_frames_max = (int) cap;
++    }
++
+     log_mel_max     = 1.5f;
+ 
+     // the encoder works in whole decoder rows
+@@ -3707,7 +3729,7 @@
+     // silence before the audio
+     add_silence((int64_t) n_left_pad * samples_per_tok);
+ 
+-    return true;
++    return voxtral_start_cache_apply(this);
+ }
+ 
+ int32_t mtmd_audio_stream_voxtral_rt::flush(bool end) {
+@@ -3826,9 +3848,11 @@
+     // last_token was sampled from the last row, the text of every row so far is out
+     n_rows_done = n_rows;
+ 
+-    mtmd_audio_stream_compute_mel(this, force);
+-    if (!mtmd_audio_stream_encode(this, force)) {
+-        return -2;
++    if (batch_prepared) {
++        batch_prepared = false;
++    } else {
++        mtmd_audio_stream_compute_mel(this, force);
++        if (!mtmd_audio_stream_encode(this, force)) return -2;
+     }
+ 
+     // drop the consumed rows once in a while
+@@ -4148,3 +4172,7 @@
+ int64_t mtmd_audio_stream_get_n_rows_flushed(const mtmd_audio_stream * s) {
+     return s->n_rows_flushed;
+ }
++
++#include "voxtral_batch_prepare.inc"
++
++#include "voxtral_start_cache.inc"
+--- /dev/null
++++ b/tools/mtmd/voxtral_batch_graph.inc
+@@ -0,0 +1,347 @@
++// Included at the end of clip.cpp. Experimental, single-owner clip_ctx API.
++// The caller must serialize access to ctx/sched and abort every participating
++// stream after a compute failure: KV writes cannot be rolled back atomically.
++
++struct clip_graph_voxtral_rt_batch final : clip_graph {
++    const clip_image_f32_batch & images;
++    const std::vector<clip_enc_state *> & states;
++    std::vector<int> frames;
++    std::vector<ggml_tensor *> raw, positions, indices, masks, stem_inputs, tails;
++    ggml_tensor * projected = nullptr;
++
++    clip_graph_voxtral_rt_batch(clip_ctx * ctx, const clip_image_f32_batch & images,
++                               const std::vector<clip_enc_state *> & states)
++        : clip_graph(ctx, images.entries.front()), images(images), states(states) {}
++
++    ggml_tensor * join_columns(const std::vector<ggml_tensor *> & parts) {
++        GGML_ASSERT(!parts.empty());
++        ggml_tensor * result = parts.front();
++        for (size_t i = 1; i < parts.size(); ++i) {
++            result = ggml_concat(ctx0, result, parts[i], 1);
++        }
++        return result;
++    }
++
++    ggml_tensor * columns(ggml_tensor * matrix, int offset, int count) {
++        // Projections are [features, sum(frames)]. Each sequence slice must
++        // become contiguous before reshaping into head/token dimensions.
++        GGML_ASSERT(matrix->ne[2] == 1 && matrix->ne[3] == 1);
++        return ggml_cont(ctx0, ggml_view_2d(ctx0, matrix, matrix->ne[0], count,
++                                         matrix->nb[1], (size_t) offset * matrix->nb[1]));
++    }
++
++    ggml_cgraph * build() override {
++        const int stack = hparams.proj_stack_factor;
++        const int n_embd_kv = n_head_kv * d_head;
++        std::vector<ggml_tensor *> stems;
++        for (size_t i = 0; i < images.entries.size(); ++i) {
++            const auto & image = images.entries[i];
++            const int n_new = (image.nx() - 2) / 2;
++            frames.push_back(n_new);
++            ggml_tensor * input = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, image.nx(), image.ny());
++            ggml_format_name(input, "inp_raw_%zu", i);
++            ggml_set_input(input);
++            raw.push_back(input);
++            ggml_tensor * tail_input = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_embd);
++            ggml_format_name(tail_input, "inp_stem_tail_%zu", i);
++            ggml_set_input(tail_input);
++            stem_inputs.push_back(tail_input);
++            ggml_tensor * pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_new);
++            ggml_format_name(pos, "inp_pos_%zu", i);
++            ggml_set_input(pos);
++            positions.push_back(pos);
++            ggml_tensor * idx = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_new);
++            ggml_format_name(idx, "inp_kv_idx_%zu", i);
++            ggml_set_input(idx);
++            indices.push_back(idx);
++            masks.push_back(build_inp_attn_mask(states[i]->n_ctx, n_new, (int) i));
++
++            ggml_tensor * cur = ggml_conv_1d(ctx0, model.conv1d_1_w, input, 1, 0, 1);
++            cur = ggml_add(ctx0, cur, model.conv1d_1_b);
++            cur = ggml_gelu_erf(ctx0, cur);
++            ggml_tensor * tail = ggml_cont(ctx0, ggml_view_2d(
++                ctx0, cur, 1, n_embd, cur->nb[1], (2 * n_new - 1) * ggml_element_size(cur)));
++            ggml_format_name(tail, "out_stem_tail_%zu", i);
++            ggml_set_output(tail);
++            ggml_build_forward_expand(gf, tail);
++            tails.push_back(tail);
++            cur = ggml_concat(ctx0, tail_input, cur, 0);
++            cur = ggml_conv_1d(ctx0, model.conv1d_2_w, cur, 2, 0, 1);
++            cur = ggml_add(ctx0, cur, model.conv1d_2_b);
++            cur = ggml_gelu_erf(ctx0, cur);
++            cur = ggml_cont(ctx0, ggml_transpose(ctx0, cur));
++            GGML_ASSERT(cur->ne[0] == n_embd && cur->ne[1] == n_new);
++            stems.push_back(cur);
++        }
++        ggml_tensor * cur = join_columns(stems);
++        for (int il = 0; il < n_layer; ++il) {
++            const auto & layer = model.layers[il];
++            // RMS normalization reduces features (ne0), never token columns.
++            ggml_tensor * norm = build_norm(cur, layer.ln_1_w, nullptr, NORM_TYPE_RMS, eps, il);
++            ggml_tensor * q_all = ggml_add(ctx0, build_mm(layer.q_w, norm), layer.q_b);
++            ggml_tensor * k_all_new = build_mm(layer.k_w, norm);
++            ggml_tensor * v_all_new = ggml_add(ctx0, build_mm(layer.v_w, norm), layer.v_b);
++            std::vector<ggml_tensor *> attention;
++            int offset = 0;
++            for (size_t i = 0; i < states.size(); ++i) {
++                const int count = frames[i];
++                auto * st = states[i];
++                ggml_tensor * q = ggml_reshape_3d(ctx0, columns(q_all, offset, count), d_head, n_head, count);
++                ggml_tensor * k = ggml_reshape_3d(ctx0, columns(k_all_new, offset, count), d_head, n_head_kv, count);
++                ggml_tensor * v = columns(v_all_new, offset, count);
++                q = ggml_rope_ext(ctx0, q, positions[i], nullptr, d_head, GGML_ROPE_TYPE_NORMAL,
++                                 0, hparams.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
++                k = ggml_rope_ext(ctx0, k, positions[i], nullptr, d_head, GGML_ROPE_TYPE_NORMAL,
++                                 0, hparams.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
++                // Preserve the original graph's ordered in-place cache writes.
++                ggml_build_forward_expand(gf, ggml_set_rows(ctx0, st->k[il],
++                    ggml_reshape_2d(ctx0, k, n_embd_kv, count), indices[i]));
++                ggml_build_forward_expand(gf, ggml_set_rows(ctx0, st->v[il], v, indices[i]));
++                ggml_tensor * cached_k = ggml_reshape_3d(ctx0, st->k[il], d_head, n_head_kv, st->n_ctx);
++                ggml_tensor * cached_v = ggml_reshape_3d(ctx0, st->v[il], d_head, n_head_kv, st->n_ctx);
++                // nullptr Wo postpones the output projection until after concat.
++                attention.push_back(build_attn(nullptr, nullptr, q, cached_k, cached_v,
++                                               masks[i], kq_scale, il));
++                offset += count;
++            }
++            ggml_tensor * x = build_mm(layer.o_w, join_columns(attention));
++            if (layer.o_b) {
++                x = ggml_add(ctx0, x, layer.o_b);
++            }
++            cur = ggml_add(ctx0, cur, x);
++            x = build_norm(cur, layer.ln_2_w, nullptr, NORM_TYPE_RMS, eps, il);
++            x = build_ffn(x, layer.ff_up_w, nullptr, layer.ff_gate_w, nullptr,
++                          layer.ff_down_w, layer.ff_down_b, hparams.ffn_op, il);
++            cur = ggml_add(ctx0, cur, x);
++        }
++        cur = build_norm(cur, model.post_ln_w, nullptr, NORM_TYPE_RMS, eps, -1);
++        // Every sequence contributes a whole number of stacks: no stack can
++        // cross a sequence boundary even though the projector runs jointly.
++        for (int count : frames) {
++            GGML_ASSERT(count % stack == 0);
++        }
++        cur = build_stack(cur, stack, n_embd);
++        cur = build_mm(model.mm_1_w, cur);
++        cur = ggml_gelu_erf(ctx0, cur);
++        projected = build_mm(model.mm_2_w, cur);
++        ggml_set_name(projected, "voxtral_batch_projected");
++        ggml_set_output(projected);
++        ggml_build_forward_expand(gf, projected);
++        return gf;
++    }
++};
++
++bool clip_encode_voxtral_batch(clip_ctx * ctx, const clip_image_f32_batch & imgs,
++                               const std::vector<clip_enc_state *> & states,
++                               std::vector<std::vector<float>> & outputs, int n_threads) {
++    const bool phase_profile = std::getenv("VOXTRAL_PHASE_PROFILE") && std::strcmp(std::getenv("VOXTRAL_PHASE_PROFILE"), "1") == 0;
++    auto tick = [&]() { return phase_profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}; };
++    const auto phase_start = tick();
++    outputs.clear();
++    if (!ctx || ctx->proj_type() != PROJECTOR_TYPE_VOXTRAL_RT || imgs.entries.empty() ||
++        imgs.entries.size() > 8 || imgs.entries.size() != states.size() || !imgs.is_audio ||
++        n_threads <= 0 || ctx->no_alloc) {
++        LOG_ERR("%s: invalid context/batch/thread arguments\n", __func__);
++        return false;
++    }
++    const auto & hp = ctx->model.hparams;
++    const int dim = hp.n_embd;
++    const int stack = hp.proj_stack_factor;
++    if (hp.n_head <= 0 || stack != 4 || hp.attn_window_size <= 0 || hp.n_layer <= 0) {
++        LOG_ERR("%s: unsupported Voxtral encoder dimensions\n", __func__);
++        return false;
++    }
++    const int head_dim = hp.n_embd_head > 0 ? hp.n_embd_head : dim / hp.n_head;
++    const int dim_kv = hp.n_head_kv * head_dim;
++    std::unordered_set<const void *> unique_states, unique_buffers, unique_cache_tensors;
++    std::vector<int> counts;
++    for (size_t i = 0; i < states.size(); ++i) {
++        auto * st = states[i];
++        const auto & img = imgs.entries[i];
++        const int count = (img.nx() - 2) / 2;
++        if (!st || !unique_states.insert(st).second || !st->buf ||
++            !unique_buffers.insert(st->buf.get()).second || img.nx() <= 2 ||
++            (img.nx() - 2) % 2 || count <= 0 || count % stack ||
++            img.ny() != hp.n_mel_bins || img.get_ro_buf().size() != (size_t) img.nx() * img.ny() ||
++            st->n_ctx <= hp.attn_window_size || count > st->n_ctx - hp.attn_window_size ||
++            st->slot_pos.size() != (size_t) st->n_ctx || st->n_past < 0 ||
++            st->n_past > std::numeric_limits<int32_t>::max() - count ||
++            st->k.size() != (size_t) hp.n_layer || st->v.size() != (size_t) hp.n_layer ||
++            (!st->stem_tail.empty() && st->stem_tail.size() != (size_t) dim)) {
++            LOG_ERR("%s: invalid or shared per-stream state/input at %zu\n", __func__, i);
++            return false;
++        }
++        for (int s = 0; s < st->n_ctx; ++s) {
++            const int32_t p = st->slot_pos[s];
++            if (p != -1 && (p < 0 || p >= st->n_past || p % st->n_ctx != s)) {
++                LOG_ERR("%s: inconsistent encoder ring metadata\n", __func__);
++                return false;
++            }
++        }
++        for (int il = 0; il < hp.n_layer; ++il) {
++            for (ggml_tensor * tensor : {st->k[il], st->v[il]}) {
++                if (!tensor || !unique_cache_tensors.insert(tensor).second ||
++                    (tensor->type != GGML_TYPE_F16 && tensor->type != GGML_TYPE_Q8_0) ||
++                    tensor->type != states.front()->k.front()->type || tensor->ne[0] != dim_kv ||
++                    tensor->ne[1] != st->n_ctx || tensor->ne[2] != 1 || tensor->ne[3] != 1) {
++                    LOG_ERR("%s: invalid/shared KV tensor\n", __func__);
++                    return false;
++                }
++            }
++        }
++        counts.push_back(count);
++    }
++    // Resolve AUTO flash attention and other warmup invariants through the
++    // original loader before building this graph; warmup does not use states.
++    if (!ctx->is_allocated) {
++        clip_image_f32_batch warmup_images;
++        warmup_images.is_audio = true;
++        warmup_images.entries.push_back(imgs.entries.front());
++        clip_model_loader::warmup(*ctx, warmup_images);
++    }
++    ggml_backend_sched_reset(ctx->sched.get());
++    // clip_ctx originally reserves only 8192 nodes. An eight-stream graph with
++    // separate attention branches needs a larger hash/metadata capacity too.
++    // Scheduler callbacks are not exposed by a getter: callers with custom
++    // callbacks must reinstall them after this one-time capacity upgrade.
++    constexpr int batch_nodes = 32768;
++    if (ctx->max_nodes < batch_nodes) {
++        ggml_backend_sched_ptr larger(ggml_backend_sched_new(
++            ctx->backend_ptrs.data(), ctx->backend_buft.data(), ctx->backend_ptrs.size(),
++            batch_nodes, false, true));
++        if (!larger) {
++            LOG_ERR("%s: failed to create batch scheduler\n", __func__);
++            return false;
++        }
++        ctx->sched = std::move(larger);
++        ctx->max_nodes = batch_nodes;
++        ctx->buf_compute_meta.resize((size_t) batch_nodes * ggml_tensor_overhead() +
++                                     ggml_graph_overhead_custom(batch_nodes, false));
++        LOG_INF("%s: scheduler capacity raised to %d; custom callbacks require reinstall\n",
++                __func__, batch_nodes);
++    }
++    const auto phase_build = tick();
++    clip_graph_voxtral_rt_batch builder(ctx, imgs, states);
++    ggml_cgraph * graph = builder.build();
++    ggml_tensor * projected = builder.projected; // save before scheduling can reorder nodes
++    const char * direct_flag = std::getenv("VOXTRAL_ENCODER_DIRECT_KV");
++    if (direct_flag && std::strcmp(direct_flag,"1") == 0) {
++        size_t direct_nodes = 0;
++        for (int i=0;i<ggml_graph_n_nodes(graph);++i) {
++            ggml_tensor * node = ggml_graph_node(graph,i);
++            if (std::strncmp(node->name,"encoder_direct_kv_",18) != 0) continue;
++            if (node->op != GGML_OP_FLASH_ATTN_EXT || node->src[1]->type != GGML_TYPE_F16 ||
++                node->src[2]->type != GGML_TYPE_F16 || !node->src[1]->view_src || !node->src[2]->view_src ||
++                node->src[1]->op == GGML_OP_CPY || node->src[2]->op == GGML_OP_CPY ||
++                !ggml_backend_supports_op(ctx->backend,node)) {
++                LOG_ERR("VOXTRAL_ENCODER_DIRECT_KV invalid/unsupported direct attention\n");
++                return false;
++            }
++            ++direct_nodes;
++        }
++        if (direct_nodes != states.size()*hp.n_layer) {
++            LOG_ERR("VOXTRAL_ENCODER_DIRECT_KV incomplete direct-read coverage\n");
++            return false;
++        }
++        static bool reported = false;
++        if (!reported) {
++            LOG_WRN("VOXTRAL_ENCODER_DIRECT_KV nodes=%zu dtype=f16 views=1 backend=%s\n",
++                direct_nodes,ggml_backend_name(ctx->backend));
++            reported = true;
++        }
++    }
++    const auto phase_alloc = tick();
++    if (!ggml_backend_sched_alloc_graph(ctx->sched.get(), graph)) {
++        LOG_ERR("%s: graph allocation failed\n", __func__);
++        return false;
++    }
++    const auto phase_upload = tick();
++    int64_t total_rows = 0;
++    for (size_t i = 0; i < states.size(); ++i) {
++        auto * st = states[i];
++        const int count = counts[i];
++        total_rows += count / stack;
++        const auto & raw = imgs.entries[i].get_ro_buf();
++        ggml_backend_tensor_set(builder.raw[i], raw.data(), 0, raw.size() * sizeof(float));
++        std::vector<float> tail = st->stem_tail;
++        tail.resize(dim, 0.0f);
++        ggml_backend_tensor_set(builder.stem_inputs[i], tail.data(), 0, tail.size() * sizeof(float));
++        std::vector<int32_t> positions(count), slot_positions = st->slot_pos;
++        std::vector<int64_t> indices(count);
++        for (int j = 0; j < count; ++j) {
++            positions[j] = st->n_past + j;
++            indices[j] = positions[j] % st->n_ctx;
++            slot_positions[indices[j]] = positions[j];
++        }
++        ggml_backend_tensor_set(builder.positions[i], positions.data(), 0, positions.size() * sizeof(int32_t));
++        ggml_backend_tensor_set(builder.indices[i], indices.data(), 0, indices.size() * sizeof(int64_t));
++        std::vector<float> mask((size_t) st->n_ctx * count, -INFINITY);
++        for (int j = 0; j < count; ++j) {
++            for (int s = 0; s < st->n_ctx; ++s) {
++                const int32_t p = slot_positions[s];
++                if (p >= 0 && p <= positions[j] && p > positions[j] - hp.attn_window_size) {
++                    mask[(size_t) j * st->n_ctx + s] = 0.0f;
++                }
++            }
++        }
++        if (builder.masks[i]->type == GGML_TYPE_F16) {
++            std::vector<ggml_fp16_t> converted(mask.size());
++            ggml_fp32_to_fp16_row(mask.data(), converted.data(), mask.size());
++            ggml_backend_tensor_set(builder.masks[i], converted.data(), 0, converted.size() * sizeof(ggml_fp16_t));
++        } else {
++            GGML_ASSERT(builder.masks[i]->type == GGML_TYPE_F32);
++            ggml_backend_tensor_set(builder.masks[i], mask.data(), 0, mask.size() * sizeof(float));
++        }
++    }
++    GGML_ASSERT(projected->type == GGML_TYPE_F32 && projected->ne[1] == total_rows &&
++                projected->ne[2] == 1 && projected->ne[3] == 1);
++    ggml_backend_dev_t dev = ggml_backend_get_device(ctx->backend_cpu);
++    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
++    if (reg) {
++        auto set_threads = (ggml_backend_set_n_threads_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads");
++        if (set_threads) {
++            set_threads(ctx->backend_cpu, n_threads);
++        }
++    }
++    const auto phase_compute = tick();
++    const auto status = ggml_backend_sched_graph_compute(ctx->sched.get(), graph);
++    const auto phase_readback = tick();
++    if (status != GGML_STATUS_SUCCESS) {
++        LOG_ERR("%s: compute failed (%d); all participating states must be discarded\n", __func__, status);
++        return false;
++    }
++    // Read every output before any later scheduler reset. Publish state metadata
++    // only after successful compute and output copies.
++    std::vector<std::vector<float>> next_outputs(states.size()), next_tails(states.size());
++    size_t offset = 0;
++    for (size_t i = 0; i < states.size(); ++i) {
++        next_outputs[i].resize((size_t) projected->ne[0] * (counts[i] / stack));
++        ggml_backend_tensor_get(projected, next_outputs[i].data(), offset * sizeof(float),
++                                next_outputs[i].size() * sizeof(float));
++        offset += next_outputs[i].size();
++        GGML_ASSERT(builder.tails[i]->type == GGML_TYPE_F32 && ggml_nelements(builder.tails[i]) == dim);
++        next_tails[i].resize(dim);
++        ggml_backend_tensor_get(builder.tails[i], next_tails[i].data(), 0, dim * sizeof(float));
++    }
++    const auto phase_publish = tick();
++    for (size_t i = 0; i < states.size(); ++i) {
++        auto * st = states[i];
++        st->stem_tail = std::move(next_tails[i]);
++        for (int j = 0; j < counts[i]; ++j) {
++            st->slot_pos[(st->n_past + j) % st->n_ctx] = st->n_past + j;
++        }
++        st->n_past += counts[i];
++    }
++    outputs = std::move(next_outputs);
++    if (phase_profile) {
++        const auto done = tick();
++        auto ms = [](auto begin, auto end) { return std::chrono::duration<double,std::milli>(end-begin).count(); };
++        const double stamp = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
++        LOG_WRN("ENCODER_PHASE_COST {\"unix\":%.6f,\"streams\":%zu,\"output_rows\":%lld,\"kv_type\":\"%s\",\"prepare_ms\":%.6f,\"build_ms\":%.6f,\"alloc_ms\":%.6f,\"upload_ms\":%.6f,\"compute_ms\":%.6f,\"readback_ms\":%.6f,\"publish_ms\":%.6f,\"total_ms\":%.6f}\n",
++            stamp,states.size(),(long long) total_rows,ggml_type_name(states.front()->k.front()->type),
++            ms(phase_start,phase_build),ms(phase_build,phase_alloc),ms(phase_alloc,phase_upload),
++            ms(phase_upload,phase_compute),ms(phase_compute,phase_readback),ms(phase_readback,phase_publish),
++            ms(phase_publish,done),ms(phase_start,done));
++    }
++    return true;
++}
+--- /dev/null
++++ b/tools/mtmd/voxtral_batch_prepare.inc
+@@ -0,0 +1,94 @@
++// Appended to the isolated mtmd.cpp; all stream internals are visible here.
++#include <array>
++#include <atomic>
++
++bool clip_encode_voxtral_batch(clip_ctx *, const clip_image_f32_batch &,
++        const std::vector<clip_enc_state *> &, std::vector<std::vector<float>> &, int);
++
++static std::array<std::atomic<unsigned long long>, 9> voxtral_batch_counts{};
++
++static void voxtral_encoder_batch_report() {
++    unsigned long long total = 0;
++    for (size_t i = 1; i < voxtral_batch_counts.size(); ++i) total += voxtral_batch_counts[i].load();
++    if (!total) return;
++    LOG_WRN("VOXTRAL_BATCH_STATS b1=%llu b2=%llu b3=%llu b4=%llu b5=%llu b6=%llu b7=%llu b8=%llu\n",
++        voxtral_batch_counts[1].load(), voxtral_batch_counts[2].load(),
++        voxtral_batch_counts[3].load(), voxtral_batch_counts[4].load(),
++        voxtral_batch_counts[5].load(), voxtral_batch_counts[6].load(),
++        voxtral_batch_counts[7].load(), voxtral_batch_counts[8].load());
++}
++
++extern "C" MTMD_API bool mtmd_audio_stream_prepare_batch(mtmd_audio_stream ** streams, size_t count);
++
++extern "C" MTMD_API bool mtmd_audio_stream_prepare_batch(mtmd_audio_stream ** streams, size_t count) {
++    const char * value = std::getenv("VOXTRAL_ENCODER_BATCH_MAX");
++    if (!value || !count) return true;
++    char * end = nullptr;
++    const long limit = std::strtol(value, &end, 10);
++    if (!end || *end != '\0' || limit < 1 || limit > 8) return false;
++    std::vector<mtmd_audio_stream_voxtral_rt *> candidates;
++    for (size_t i = 0; i < count; ++i) {
++        auto * s = dynamic_cast<mtmd_audio_stream_voxtral_rt *>(streams[i]);
++        if (!s) continue; // all other model types retain the original step implementation
++        GGML_ASSERT(!s->batch_prepared);
++        GGML_ASSERT(std::find(candidates.begin(), candidates.end(), s) == candidates.end());
++        mtmd_audio_stream_compute_mel(s, s->pending_flush);
++        candidates.push_back(s);
++    }
++    // All input is a finite snapshot from this server iteration. No waiting is added.
++    while (true) {
++        clip_image_f32_batch images;
++        images.is_audio = true;
++        std::vector<mtmd_audio_stream_voxtral_rt *> jobs;
++        std::vector<clip_enc_state *> states;
++        std::vector<int> consumed;
++        for (auto * s : candidates) {
++            const int available = (int) (s->mel.size() / s->n_mel);
++            int n = available - available % s->frames_per_tok;
++            if (!s->pending_flush) {
++                if (available < s->n_step_mel) continue;
++                n = std::min(n, s->n_step_mel);
++            }
++            n = std::min(n, 2 * s->n_frames_max);
++            if (n <= 0) continue;
++            if (!jobs.empty()) GGML_ASSERT(s->ctx_clip == jobs.front()->ctx_clip);
++            const int n_in = n + 2;
++            std::vector<float> data((size_t) s->n_mel * n_in);
++            for (int m = 0; m < s->n_mel; ++m) {
++                data[(size_t) m * n_in] = s->mel_ctx[m];
++                data[(size_t) m * n_in + 1] = s->mel_ctx[s->n_mel + m];
++                for (int t = 0; t < n; ++t) {
++                    data[(size_t) m * n_in + 2 + t] = s->mel[(size_t) t * s->n_mel + m];
++                }
++            }
++            clip_image_f32 img;
++            img.set_size({n_in, s->n_mel}, false, true);
++            img.cpy_buf(data);
++            images.entries.push_back(std::move(img));
++            jobs.push_back(s);
++            states.push_back(s->enc_state);
++            consumed.push_back(n);
++            if (jobs.size() == (size_t) limit) break;
++        }
++        if (jobs.empty()) break;
++        std::vector<std::vector<float>> outputs;
++        if (!clip_encode_voxtral_batch(jobs.front()->ctx_clip, images, states, outputs, jobs.front()->ctx->n_threads)) {
++            return false; // caller aborts; partially advanced states must never be reused
++        }
++        GGML_ASSERT(outputs.size() == jobs.size());
++        const auto calls = ++voxtral_batch_counts[jobs.size()];
++        if (jobs.size() > 1 && calls <= 3) {
++            LOG_WRN("VOXTRAL_BATCH_EXECUTED streams=%zu frames0=%d\n", jobs.size(), consumed[0] / 2);
++        }
++        for (size_t i = 0; i < jobs.size(); ++i) {
++            auto * s = jobs[i];
++            const int n = consumed[i];
++            GGML_ASSERT(outputs[i].size() == (size_t) s->n_embd * (n / s->frames_per_tok));
++            s->embd.insert(s->embd.end(), outputs[i].begin(), outputs[i].end());
++            s->mel_ctx.assign(s->mel.begin() + (size_t) (n - 2) * s->n_mel, s->mel.begin() + (size_t) n * s->n_mel);
++            s->mel.erase(s->mel.begin(), s->mel.begin() + (size_t) n * s->n_mel);
++        }
++    }
++    for (auto * s : candidates) s->batch_prepared = true;
++    return true;
++}
+--- /dev/null
++++ b/tools/mtmd/voxtral_start_cache.inc
+@@ -0,0 +1,135 @@
++// Context-owned immutable device snapshot of the synthetic-only audio prefix.
++// This backend context is already serialized by the server; no global model map.
++#include "ggml-backend.h"
++#include <chrono>
++ggml_backend_t clip_voxtral_start_cache_backend(clip_ctx *);
++
++struct voxtral_start_cache {
++    int n_ctx, n_past, n_step_mel, n_frames_max, n_embd;
++    int64_t buf_pos, n_samples, n_frames;
++    std::vector<int32_t> slot_pos;
++    std::vector<llama_token> prefix;
++    std::vector<float> stem_tail, buf, mel, mel_ctx, embd;
++    ggml_context_ptr tensor_meta;
++    ggml_backend_buffer_ptr tensor_buffer;
++    std::vector<ggml_tensor *> tensors;
++    uint64_t hits = 0;
++};
++
++static bool voxtral_start_cache_apply(mtmd_audio_stream_voxtral_rt * s) {
++    const char * enabled = std::getenv("VOXTRAL_START_CACHE");
++    if (!enabled || std::strcmp(enabled, "0") == 0) return true;
++    if (std::strcmp(enabled, "1") != 0 || s->n_step_mel != 32 || s->frames_per_tok != 8
++        || s->n_frames_max != 64 || s->n_mel != 128 || s->n_embd != 3072
++        || !std::getenv("VOXTRAL_ENCODER_BATCH_MAX")) {
++        LOG_ERR("VOXTRAL_START_CACHE unsupported flag/layout: requires tested320ms/cap64 Voxtral batch path\n");
++        return false;
++    }
++    const auto start = std::chrono::steady_clock::now();
++    auto & owner = s->ctx->voxtral_start;
++    if (!owner) {
++        // Computing mel with no real samples preserves its centered-window
++        // lookahead. Seven full320ms steps fit; the boundary remains pending.
++        mtmd_audio_stream * job = s;
++        if (!mtmd_audio_stream_prepare_batch(&job, 1)) return false;
++        s->batch_prepared = false;
++        GGML_ASSERT(s->enc_state->n_past == 112 && s->embd.size() == (size_t) 28*s->n_embd);
++        GGML_ASSERT(s->n_samples == (int64_t) 32*s->samples_per_tok);
++        GGML_ASSERT((s->n_frames-1)*s->hop+s->n_fft/2 <= s->n_samples);
++        auto cache = std::make_shared<voxtral_start_cache>();
++        auto * state = s->enc_state;
++        cache->n_ctx = state->n_ctx; cache->n_past = state->n_past;
++        cache->n_step_mel = s->n_step_mel; cache->n_frames_max = s->n_frames_max; cache->n_embd = s->n_embd;
++        cache->buf_pos = s->buf_pos; cache->n_samples = s->n_samples; cache->n_frames = s->n_frames;
++        cache->slot_pos = state->slot_pos; cache->stem_tail = state->stem_tail;
++        cache->prefix = s->prefix; cache->buf = s->buf; cache->mel = s->mel;
++        cache->mel_ctx = s->mel_ctx; cache->embd = s->embd;
++        ggml_init_params params = {ggml_tensor_overhead()*2*state->k.size(), nullptr, true};
++        cache->tensor_meta.reset(ggml_init(params));
++        for (size_t layer = 0; layer < state->k.size(); ++layer) {
++            for (ggml_tensor * tensor : {state->k[layer], state->v[layer]}) {
++                cache->tensors.push_back(ggml_new_tensor_2d(cache->tensor_meta.get(), tensor->type, tensor->ne[0], state->n_past));
++            }
++        }
++        auto backend = clip_voxtral_start_cache_backend(s->ctx_clip);
++        cache->tensor_buffer.reset(ggml_backend_alloc_ctx_tensors(cache->tensor_meta.get(), backend));
++        if (!cache->tensor_buffer) return false;
++        size_t bytes = 0;
++        size_t index = 0;
++        for (size_t layer = 0; layer < state->k.size(); ++layer) {
++            for (ggml_tensor * tensor : {state->k[layer], state->v[layer]}) {
++                GGML_ASSERT((tensor->type == GGML_TYPE_F16 || tensor->type == GGML_TYPE_Q8_0) && ggml_is_contiguous(tensor));
++                ggml_tensor prefix = *tensor;
++                prefix.ne[1] = state->n_past;
++                prefix.nb[2] = prefix.nb[1]*prefix.ne[1]; prefix.nb[3] = prefix.nb[2];
++                GGML_ASSERT(prefix.view_src == nullptr && prefix.view_offs == 0);
++                ggml_backend_tensor_copy_async(backend, backend, &prefix, cache->tensors[index++]);
++                bytes += ggml_nbytes(&prefix);
++            }
++        }
++        ggml_backend_synchronize(backend);
++        owner = std::move(cache);
++        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-start).count();
++        LOG_WRN("VOXTRAL_START_CACHE_BUILD rows=28 frames=112 kv_device_bytes=%zu ms=%.3f\n", bytes, ms);
++        return true;
++    }
++    const auto & cache = *owner;
++    auto * state = s->enc_state;
++    GGML_ASSERT(state->n_past == 0 && s->embd.empty() && s->n_rows == 0 && !s->pending_flush);
++    if (cache.n_ctx != state->n_ctx || cache.n_step_mel != s->n_step_mel
++        || cache.n_frames_max != s->n_frames_max || cache.n_embd != s->n_embd
++        || cache.prefix != s->prefix || cache.tensors.size() != 2*state->k.size()
++        || cache.tensors.empty() || cache.tensors.front()->type != state->k.front()->type) return false;
++    size_t index = 0;
++    auto backend = clip_voxtral_start_cache_backend(s->ctx_clip);
++    for (size_t layer = 0; layer < state->k.size(); ++layer) {
++        for (ggml_tensor * tensor : {state->k[layer], state->v[layer]}) {
++            GGML_ASSERT((tensor->type == GGML_TYPE_F16 || tensor->type == GGML_TYPE_Q8_0) && ggml_is_contiguous(tensor));
++            ggml_tensor prefix = *tensor;
++            prefix.ne[1] = cache.n_past;
++            prefix.nb[2] = prefix.nb[1]*prefix.ne[1]; prefix.nb[3] = prefix.nb[2];
++            GGML_ASSERT(prefix.view_src == nullptr && prefix.view_offs == 0);
++            ggml_backend_tensor_copy_async(backend, backend, cache.tensors[index++], &prefix);
++        }
++    }
++    ggml_backend_synchronize(backend);
++    // Every destination has its own tensor allocation. The device snapshot never
++    // receives samples or subsequent writes from any conversation.
++    state->n_past = cache.n_past; state->slot_pos = cache.slot_pos; state->stem_tail = cache.stem_tail;
++    s->buf_pos = cache.buf_pos; s->n_samples = cache.n_samples; s->n_frames = cache.n_frames;
++    s->buf = cache.buf; s->mel = cache.mel; s->mel_ctx = cache.mel_ctx; s->embd = cache.embd;
++    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-start).count();
++    LOG_WRN("VOXTRAL_START_CACHE_HIT hit=%llu rows=28 restore_ms=%.3f\n", (unsigned long long) ++owner->hits, ms);
++    return true;
++}
++
++// Correctness-probe API only: compare all live state, including active KV bytes.
++extern "C" MTMD_API bool mtmd_voxtral_stream_same_state(mtmd_audio_stream * a, mtmd_audio_stream * b);
++extern "C" MTMD_API bool mtmd_voxtral_stream_same_state(mtmd_audio_stream * a, mtmd_audio_stream * b) {
++    auto * x = dynamic_cast<mtmd_audio_stream_voxtral_rt *>(a);
++    auto * y = dynamic_cast<mtmd_audio_stream_voxtral_rt *>(b);
++    if (!x || !y || x == y || x->enc_state == y->enc_state) return false;
++    if (x->buf != y->buf || x->buf_pos != y->buf_pos || x->n_samples != y->n_samples
++        || x->n_frames != y->n_frames || x->mel != y->mel || x->embd != y->embd
++        || x->embd_off != y->embd_off || x->out != y->out || x->n_rows != y->n_rows
++        || x->n_rows_done != y->n_rows_done || x->n_rows_flushed != y->n_rows_flushed
++        || x->pending_flush != y->pending_flush || x->ended != y->ended
++        || x->prefix != y->prefix || x->mel_ctx != y->mel_ctx) return false;
++    auto * xs = x->enc_state; auto * ys = y->enc_state;
++    if (xs->n_ctx != ys->n_ctx || xs->n_past != ys->n_past || xs->slot_pos != ys->slot_pos
++        || xs->stem_tail != ys->stem_tail || xs->k.size() != ys->k.size()) return false;
++    for (size_t layer = 0; layer < xs->k.size(); ++layer) {
++        for (int which = 0; which < 2; ++which) {
++            auto * xt = which ? xs->v[layer] : xs->k[layer];
++            auto * yt = which ? ys->v[layer] : ys->k[layer];
++            if (xt == yt || xt->buffer == yt->buffer || xt->type != yt->type
++                || xt->nb[1] != yt->nb[1] || xt->ne[0] != yt->ne[0] || xt->ne[1] != yt->ne[1]) return false;
++            size_t used = xt->nb[1]*std::min(xs->n_past, xs->n_ctx);
++            std::vector<uint8_t> xb(used), yb(used);
++            ggml_backend_tensor_get(xt, xb.data(), 0, used);
++            ggml_backend_tensor_get(yt, yb.data(), 0, used);
++            if (xb != yb) return false;
++        }
++    }
++    return true;
++}
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1,3 +1,5 @@
++#include <chrono>
++#include <cstring>
+ #include "server-context.h"
+ #include <atomic>
+ #include <thread>
+@@ -21,6 +23,8 @@
+ #include "speculative.h"
+ #include "mtmd.h"
+ #include "mtmd-helper.h"
++#include <cstdlib>
++extern "C" bool mtmd_audio_stream_prepare_batch(mtmd_audio_stream **, size_t);
+ #include "base64.hpp"
+ 
+ #include <algorithm>
+@@ -3836,6 +3840,32 @@
+         std::vector<server_slot *> generating;
+         std::vector<server_slot *> drafting;
+ 
++        if (std::getenv("VOXTRAL_ENCODER_BATCH_MAX")) {
++            std::vector<mtmd_audio_stream *> streams;
++            iterate(slots, [&](server_slot & slot) {
++                if (slot.state == SLOT_STATE_GENERATING && slot.audio_stream && slot.inp_embd.empty()
++                    && slot.task->type != SERVER_TASK_TYPE_TTS && slot.task->type != SERVER_TASK_TYPE_REALTIME) {
++                    streams.push_back(slot.audio_stream.get());
++                }
++            });
++            if (!mtmd_audio_stream_prepare_batch(streams.data(), streams.size())) {
++                GGML_ABORT("Voxtral encoder batch failed; states must not be reused");
++            }
++        }
++        if (std::getenv("VOXTRAL_PREFILL_PRIORITY")) {
++            iterate(slots, [&](server_slot & slot) {
++                if (slot.state != SLOT_STATE_GENERATING || !slot.audio_stream
++                    || slot.task->type != SERVER_TASK_TYPE_TRANSCRIBE_RT) return;
++                if (!slot_audio_step(slot)) return;
++                if (slot.inp_embd.size() > (size_t) batch.n_embd
++                    && (!slot_batched || slot.inp_embd.size() > slot_batched->inp_embd.size())) {
++                    slot_batched = &slot;
++                }
++            });
++            if (slot_batched) {
++                SRV_DBG("VOXTRAL_PREFILL_PRIORITY rows=%zu slot=%d\n", slot_batched->inp_embd.size() / batch.n_embd, slot_batched->id);
++            }
++        }
+         // determine which slots are generating and drafting
+         iterate(slots, [&](server_slot & slot) {
+             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+@@ -4688,13 +4718,25 @@
+ 
+         // yield to the queue, so we can still handle metrics tasks while decoding
+         // note: the sync is done here too, so that the wait is also covered by the yield
++        const bool phase_profile = std::getenv("VOXTRAL_PHASE_PROFILE") && std::strcmp(std::getenv("VOXTRAL_PHASE_PROFILE"), "1") == 0;
++        auto phase_tick = [&]() { return phase_profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}; };
++        const auto phase_queued = phase_tick();
++        double phase_compute_ms = 0;
+         int ret = 0;
+         queue_tasks.yield_to_queue([&]() {
++            const auto phase_begin = phase_tick();
+             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+             if (ret == 0 && has_output) {
+                 llama_synchronize(ctx_tgt);
+             }
++            phase_compute_ms = std::chrono::duration<double,std::milli>(phase_tick()-phase_begin).count();
+         });
++        if (phase_profile) {
++            const double stamp = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
++            const double queued_ms = std::chrono::duration<double,std::milli>(phase_tick()-phase_queued).count();
++            SRV_WRN("DECODER_PHASE_COST {\"unix\":%.6f,\"tokens\":%d,\"has_output\":%d,\"compute_ms\":%.6f,\"queue_inclusive_ms\":%.6f,\"status\":%d}\n",
++                stamp,batch.view.size(),has_output ? 1 : 0,phase_compute_ms,queued_ms,ret);
++        }
+ 
+         if (ret != 0) {
+             {
