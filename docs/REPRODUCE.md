@@ -15,7 +15,7 @@ Preparation downloads pinned FLEURS shards and validates WAV and text hashes. Th
 
 ## AMD RX 9070 XT
 
-Download the reference at [ggml-org](https://huggingface.co/ggml-org/Voxtral-Mini-4B-Realtime-2602-GGUF). Compare both files to [the manifest](../models/amd-manifest.json). Set local paths and use an unused build directory.
+Download the reference at [ggml-org](https://huggingface.co/ggml-org/Voxtral-Mini-4B-Realtime-2602-GGUF). Use [GGUF revision `0b0f7ac`](https://huggingface.co/ggml-org/Voxtral-Mini-4B-Realtime-2602-GGUF/tree/0b0f7ac97a2bc290053ec2339b70227c59ae6386). Compare both files to [the manifest](../models/amd-manifest.json). Set local paths and use an unused build directory.
 
 ```bash
 patches/build-vulkan.sh runs/rx-build
@@ -26,7 +26,7 @@ The local launcher enables fair prefix scheduling, encoder batching and cache, d
 
 ## NVIDIA RTX 5070 Ti
 
-Install the NVIDIA serving integration using the [published model card](https://huggingface.co/lspohn/Voxtral-Mini-4B-Realtime-2602-NVFP4-vLLM-SM120) and its pinned runtime instructions. Use SM120, FP8 E4M3 K/V, the selected context budget and model alias `voxtral`. The BF16 control reconstruction and NVIDIA-specific benchmarks are documented in the same serving release.
+Install the NVIDIA serving integration using the [published model card](https://huggingface.co/lspohn/Voxtral-Mini-4B-Realtime-2602-NVFP4-vLLM-SM120) and its pinned runtime instructions. The runtime release is [v0.2.0 at commit `06602c5`](https://huggingface.co/lspohn/Voxtral-Mini-4B-Realtime-2602-NVFP4-vLLM-SM120/tree/v0.2.0). Use SM120, FP8 E4M3 K/V, the selected context budget and model alias `voxtral`. The BF16 control reconstruction and NVIDIA-specific benchmarks are documented in the same serving release.
 
 ## Shared measurements
 
@@ -34,11 +34,11 @@ Run a warm-up and then a separate timed run. For NVIDIA substitute the vLLM URL 
 
 ```bash
 python benchmarks/realtime.py runs/timing/manifest.jsonl --backend llama \
-  --url ws://127.0.0.1:8047/v1/realtime?intent=transcription --streams 8 --out runs/warmup.json
+  --url "ws://127.0.0.1:8047/v1/realtime?intent=transcription" --streams 8 --out runs/warmup.json
 python benchmarks/realtime.py runs/timing/manifest.jsonl --backend llama \
-  --url ws://127.0.0.1:8047/v1/realtime?intent=transcription --streams 8 --out runs/timed.json
+  --url "ws://127.0.0.1:8047/v1/realtime?intent=transcription" --streams 8 --out runs/timed.json
 python benchmarks/realtime.py runs/short/manifest.jsonl --backend llama \
-  --url ws://127.0.0.1:8047/v1/realtime?intent=transcription --streams 8 --count 8 --paced --out runs/paced.json
+  --url "ws://127.0.0.1:8047/v1/realtime?intent=transcription" --streams 8 --count 8 --paced --out runs/paced.json
 ```
 
 Keep failed attempts in the request journal. Benchmark source additions are a portable reconstruction. Label fresh results with the actual hardware, library versions, power settings, scheduling and GPU telemetry. Compare results only within compatible workload and memory definitions.
